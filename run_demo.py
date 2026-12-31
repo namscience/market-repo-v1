@@ -5,7 +5,7 @@ Run:  python3 run_demo.py
 
 from __future__ import annotations
 
-from marketsim import MarketSimulator, NewsEvent, SimulatorConfig
+from marketsim import MarketSimulator, NewsEvent, SimulatorConfig, format_scoreboard
 from marketsim.agents import RSIAgent, TrivialAgent
 
 
@@ -76,6 +76,8 @@ def main() -> None:
     print(f"  wall time   : {s['wall_time_s']:.3f} s")
     print(f"  steps/sec   : {s['steps_per_s']:,.0f}")
     print(f"  requests/sec: {s['requests_per_s']:,.0f}")
+
+    print("\n" + format_scoreboard(sim, "AAA", event_tick=150))
 
 
 if __name__ == "__main__":

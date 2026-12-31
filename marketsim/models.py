@@ -184,6 +184,36 @@ class NewsEvent:
     event_id: int = 0
 
 
+def flip_news(events: Tuple[NewsEvent, ...] | list) -> list[NewsEvent]:
+    """Causal control helper: reverse the sign of sentiment and numeric value."""
+    return [
+        NewsEvent(
+            release_time=e.release_time,
+            headline=f"[FLIPPED] {e.headline}",
+            symbol=e.symbol,
+            sentiment=-e.sentiment,
+            value=None if e.value is None else -e.value,
+            event_id=e.event_id,
+        )
+        for e in events
+    ]
+
+
+def delay_news(events: Tuple[NewsEvent, ...] | list, delta_ticks: int) -> list[NewsEvent]:
+    """Causal control helper: shift release_time forward by `delta_ticks`."""
+    return [
+        NewsEvent(
+            release_time=e.release_time + delta_ticks,
+            headline=e.headline,
+            symbol=e.symbol,
+            sentiment=e.sentiment,
+            value=e.value,
+            event_id=e.event_id,
+        )
+        for e in events
+    ]
+
+
 @dataclass(frozen=True, **_SLOTS)
 class AccountView:
     """Read-only view of an agent's own account (floats in currency units)."""

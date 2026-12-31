@@ -10,9 +10,14 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from marketsim import (Action, ActionType, Exchange, LookAheadError, MarketSimulator, NewsEvent,  # noqa: E402
-                       Order, OrderStatus, OrderType, Side, SimulatorConfig)
-from marketsim.agents import BaseAgent, RSIAgent, TrivialAgent  # noqa: E402
+from marketsim import (DEFAULT_EQUITY_REFERENCE, Action, ActionType, Exchange, LookAheadError,  # noqa: E402
+                       MarketSimulator, NewsEvent, Order, OrderStatus, OrderType, Side,
+                       SimulatorConfig, compare_to_reference, compute_agent_scores,
+                       compute_event_response, compute_microstructure, compute_stylized_facts,
+                       compute_stylized_facts_from_csv, delay_news, export_trace_csv, flip_news,
+                       format_scoreboard)
+from marketsim.agents import (BaseAgent, FundamentalistAgent, LLMAgent, MarketMakerAgent,  # noqa: E402
+                              MomentumAgent, RSIAgent, TrivialAgent, mock_llm_fn)
 
 BUY, SELL = Side.BUY, Side.SELL
 
@@ -384,6 +389,27 @@ class TestNoLookAhead(unittest.TestCase):
         with self.assertRaises(Exception):
             obs.timestamp = 99
 
+    def test_per_agent_news_delay_strict_anti_leakage(self):
+        cfg = SimulatorConfig(symbols=("X",), steps_per_day=50, initial_positions={"X": 100})
+        fast, slow = ProbeAgent("fast"), ProbeAgent("slow")
+        news = [NewsEvent(10, "EIA shock", symbol="X", sentiment=+1.0, value=-2.0)]
+        sim = MarketSimulator(cfg, [fast, slow], news)
+        sim.hub.set_news_delay("slow", 5)
+        sim.run(num_steps=20)
+
+        fast_hits = [(o.timestamp, e.headline) for o in fast.seen for e in o.news]
+        slow_hits = [(o.timestamp, e.headline) for o in slow.seen for e in o.news]
+        self.assertEqual(fast_hits, [(10, "EIA shock")])
+        self.assertEqual(slow_hits, [(15, "EIA shock")])
+
+    def test_counterfactual_news_helpers(self):
+        evs = [NewsEvent(10, "CPI surprise", symbol="X", sentiment=+0.8, value=0.5)]
+        flipped = flip_news(evs)
+        delayed = delay_news(evs, 7)
+        self.assertEqual(flipped[0].sentiment, -0.8)
+        self.assertEqual(flipped[0].value, -0.5)
+        self.assertEqual(delayed[0].release_time, 17)
+
 
 # --------------------------------------------------------------------------- 6
 def build_sim(seed):
@@ -446,6 +472,94 @@ class TestAgents(unittest.TestCase):
         sim.run(num_steps=10)
         self.assertEqual(sim.hub.agent_errors, 10)
         self.assertEqual(sim.exchange.audit(), [])
+
+    def test_market_maker_quotes_two_sides(self):
+        cfg = SimulatorConfig(symbols=("X",), initial_prices={"X": 100.0},
+                              steps_per_day=50, initial_positions={"X": 500})
+        mm = MarketMakerAgent("mm", half_spread_ticks=3, num_levels=2, order_lots=5,
+                              refresh_interval=1)
+        sim = MarketSimulator(cfg, [mm])
+        sim.run(num_steps=2)
+        book = sim.exchange.books["X"]
+        self.assertIsNotNone(book.best_bid)
+        self.assertIsNotNone(book.best_ask)
+        self.assertLess(book.best_bid, 100.0)
+        self.assertGreater(book.best_ask, 100.0)
+        self.assertEqual(sim.exchange.audit(), [])
+
+    def test_fundamentalist_reacts_to_news(self):
+        cfg = SimulatorConfig(symbols=("X",), initial_prices={"X": 100.0},
+                              steps_per_day=50, initial_positions={"X": 500},
+                              settlement_t_plus_n=0)
+        mm = MarketMakerAgent("mm", half_spread_ticks=2, order_lots=10, refresh_interval=1)
+        fund = FundamentalistAgent("fund", initial_noise_pct=0.0, news_impact_pct=0.03,
+                                   cooldown_ticks=1)
+        news = [NewsEvent(5, "Strong earnings", symbol="X", sentiment=+1.0)]
+        sim = MarketSimulator(cfg, [mm, fund], news)
+        sim.run(num_steps=10)
+        self.assertGreater(fund.fair_value["X"], 102.0)
+        self.assertGreater(sim.exchange.accounts["fund"].positions["X"], 500)
+        self.assertTrue(sim.conservation_ok())
+        self.assertEqual(sim.exchange.audit(), [])
+
+    def test_heterogeneous_ecology_runs_cleanly(self):
+        cfg = SimulatorConfig(symbols=("AAA", "BBB"),
+                              initial_prices={"AAA": 100.0, "BBB": 50.0},
+                              steps_per_day=50, lot_size=10, fee_rate=0.0005,
+                              initial_positions={"AAA": 1000, "BBB": 1000}, seed=99)
+        agents = [
+            MarketMakerAgent("mm_0", order_lots=3),
+            MarketMakerAgent("mm_1", half_spread_ticks=3, order_lots=3),
+            FundamentalistAgent("fund_0", news_impact_pct=0.03),
+            FundamentalistAgent("fund_1", news_impact_pct=0.02),
+            MomentumAgent("mom_0", lookback=4),
+            MomentumAgent("mom_1", lookback=8),
+            RSIAgent("rsi_0", period=8),
+            TrivialAgent("noise_0"),
+            TrivialAgent("noise_1"),
+        ]
+        news = [NewsEvent(20, "AAA surge", symbol="AAA", sentiment=+1.0),
+                NewsEvent(60, "BBB drop", symbol="BBB", sentiment=-1.0)]
+        sim = MarketSimulator(cfg, agents, news).run(num_days=2)
+        self.assertGreater(sim.totals["trades"], 50)
+        self.assertTrue(sim.conservation_ok())
+        self.assertEqual(sim.exchange.audit(), [])
+        self.assertEqual(sim.hub.agent_errors, 0)
+
+    def test_llm_agent_event_driven_calls_and_trading(self):
+        cfg = SimulatorConfig(symbols=("AAA",), initial_prices={"AAA": 100.0},
+                              steps_per_day=50, initial_positions={"AAA": 500},
+                              settlement_t_plus_n=0, seed=5)
+        mm = MarketMakerAgent("mm", half_spread_ticks=2, order_lots=10, refresh_interval=1)
+        llm = LLMAgent("llm_0", llm_fn=mock_llm_fn, cooldown_ticks=1)
+        news = [NewsEvent(5, "AAA beats earnings strongly", symbol="AAA", sentiment=+1.0)]
+        sim = MarketSimulator(cfg, [mm, llm], news).run(num_steps=15)
+
+        # Called ONLY on the 1 news tick (not all 15 ticks!)
+        self.assertEqual(llm.calls_made, 1)
+        self.assertEqual(llm.parse_failures, 0)
+        self.assertGreater(llm.fair_value["AAA"], 102.0)
+        self.assertGreater(sim.exchange.accounts["llm_0"].positions["AAA"], 500)
+        self.assertTrue(sim.conservation_ok())
+        self.assertEqual(sim.exchange.audit(), [])
+
+    def test_llm_agent_handles_bad_json_and_budget_cap(self):
+        cfg = SimulatorConfig(symbols=("AAA",), steps_per_day=50, initial_positions={"AAA": 100})
+        bad_llm = LLMAgent("bad", llm_fn=lambda _: "not json at all", max_calls=1)
+        fenced_llm = LLMAgent(
+            "fenced",
+            llm_fn=lambda _: '```json\n{"fair_value_shift_pct": 0.05, "confidence": 0.9}\n```',
+            max_calls=1,
+        )
+        news = [NewsEvent(2, "News 1", symbol="AAA"), NewsEvent(5, "News 2", symbol="AAA")]
+        sim = MarketSimulator(cfg, [bad_llm, fenced_llm], news).run(num_steps=10)
+
+        self.assertEqual(bad_llm.calls_made, 1)       # respected max_calls=1
+        self.assertEqual(bad_llm.parse_failures, 1)   # failed safely, did not crash
+        self.assertEqual(fenced_llm.calls_made, 1)
+        self.assertEqual(fenced_llm.parse_failures, 0)
+        self.assertAlmostEqual(fenced_llm.fair_value["AAA"], 105.0)
+        self.assertEqual(sim.hub.agent_errors, 0)
 
 
 # --------------------------------------------------------------------------- 7
@@ -516,6 +630,150 @@ class TestStressAndThroughput(unittest.TestCase):
         self.assertEqual(ex.stats["accepted"], n)
         self.assertEqual(ex.audit(), [])
         self.assertGreater(rate, 5_000)
+
+
+# --------------------------------------------------------------------------- 8
+class TestCheckpointAndFork(unittest.TestCase):
+    def _warm_sim(self, steps=20):
+        cfg = SimulatorConfig(symbols=("CL",), initial_prices={"CL": 75.0},
+                              steps_per_day=100, seed=42, fee_rate=0.0002, lot_size=1,
+                              initial_positions={"CL": 500})
+        agents = [TrivialAgent(f"bg_{i}", invalid_prob=0.05) for i in range(6)]
+        news = [NewsEvent(25, "original scheduled news", symbol="CL", sentiment=+0.8)]
+        sim = MarketSimulator(cfg, agents, news)
+        sim.run(num_steps=steps)
+        return sim
+
+    def test_fork_matches_uninterrupted_run_exactly(self):
+        sim = self._warm_sim(20)
+        ckpt = sim.checkpoint()
+        forked = ckpt.fork()
+
+        # Exact B_0 parity before stepping
+        self.assertEqual(forked.t, sim.t)
+        self.assertEqual(forked.exchange.books["CL"].snapshot(forked.t - 1),
+                         sim.exchange.books["CL"].snapshot(sim.t - 1))
+
+        # Continuing both produces bit-for-bit identical trades & accounts
+        sim.run(num_steps=30)
+        forked.run(num_steps=30)
+        self.assertEqual(signature(sim), signature(forked))
+        self.assertTrue(forked.conservation_ok())
+        self.assertEqual(forked.exchange.audit(), [])
+
+    def test_fork_isolation_and_counterfactual_interventions(self):
+        sim = self._warm_sim(20)
+        ckpt = sim.checkpoint()
+        b0_snap = sim.exchange.books["CL"].snapshot(sim.t - 1)
+
+        # World A: no event (replace_news=True, no news)
+        world_a = ckpt.fork(replace_news=True)
+        # World B: positive shock + extra agents
+        world_b = ckpt.fork(
+            extra_agents=[RSIAgent("ev_rsi", period=5, trade_lots=5),
+                          TrivialAgent("ev_triv", market_prob=0.4, invalid_prob=0.0)],
+            news=[NewsEvent(22, "EIA surprise draw", symbol="CL", sentiment=+1.0, value=-2.5)],
+            replace_news=True,
+        )
+        # World C: sign-flipped shock, same extra agents
+        world_c = ckpt.fork(
+            extra_agents=[RSIAgent("ev_rsi", period=5, trade_lots=5),
+                          TrivialAgent("ev_triv", market_prob=0.4, invalid_prob=0.0)],
+            news=[NewsEvent(22, "EIA surprise build", symbol="CL", sentiment=-1.0, value=+2.5)],
+            replace_news=True,
+        )
+
+        # All worlds start from identical B_0
+        for w in (world_a, world_b, world_c):
+            self.assertEqual(w.exchange.books["CL"].snapshot(w.t - 1), b0_snap)
+
+        for w in (world_a, world_b, world_c):
+            w.run(num_steps=25)
+            self.assertTrue(w.conservation_ok())
+            self.assertEqual(w.exchange.audit(), [])
+
+        # Checkpoint itself was never mutated by any fork
+        fresh = ckpt.fork()
+        self.assertEqual(fresh.t, 20)
+        self.assertEqual(fresh.exchange.books["CL"].snapshot(fresh.t - 1), b0_snap)
+
+        # News delivered accurately per counterfactual world
+        self.assertEqual(world_a.hub.released_news, [])
+        self.assertEqual([(t, e.headline) for t, e in world_b.hub.released_news],
+                         [(22, "EIA surprise draw")])
+        self.assertEqual([(t, e.headline) for t, e in world_c.hub.released_news],
+                         [(22, "EIA surprise build")])
+        self.assertNotEqual(signature(world_b), signature(world_c))
+
+    def test_fork_seed_override_is_deterministic(self):
+        ckpt = self._warm_sim(15).checkpoint()
+        w1 = ckpt.fork(seed=101).run(num_steps=20)
+        w2 = ckpt.fork(seed=101).run(num_steps=20)
+        w3 = ckpt.fork(seed=202).run(num_steps=20)
+        self.assertEqual(signature(w1), signature(w2))
+        self.assertNotEqual(signature(w1), signature(w3))
+
+
+# --------------------------------------------------------------------------- 9
+class TestMetrics(unittest.TestCase):
+    def test_stylized_facts_microstructure_and_event_response(self):
+        cfg = SimulatorConfig(symbols=("AAA",), initial_prices={"AAA": 100.0},
+                              steps_per_day=100, lot_size=1, fee_rate=0.0002,
+                              initial_positions={"AAA": 1000}, settlement_t_plus_n=0, seed=7)
+        agents = [
+            MarketMakerAgent("mm_0", half_spread_ticks=2, order_lots=10, refresh_interval=1),
+            MarketMakerAgent("mm_1", half_spread_ticks=3, order_lots=10, refresh_interval=2),
+            FundamentalistAgent("fund_0", initial_noise_pct=0.0, news_impact_pct=0.04,
+                                cooldown_ticks=1),
+            FundamentalistAgent("fund_1", initial_noise_pct=0.0, news_impact_pct=0.03,
+                                cooldown_ticks=1),
+            MomentumAgent("mom_0", lookback=3, cooldown_ticks=2),
+            TrivialAgent("noise_0", invalid_prob=0.0),
+        ]
+        news = [NewsEvent(20, "Bullish shock", symbol="AAA", sentiment=+1.0)]
+        sim = MarketSimulator(cfg, agents, news).run(num_steps=60)
+
+        sf = compute_stylized_facts(sim, "AAA")
+        self.assertGreater(sf.volatility_bps, 0.0)
+        self.assertTrue(-1.0 <= sf.abs_return_acf1 <= 1.0)
+        self.assertTrue(-1.0 <= sf.abs_return_volume_corr <= 1.0)
+        self.assertTrue(0.0 <= sf.near_limit_freq <= 1.0)
+
+        ms = compute_microstructure(sim, "AAA")
+        self.assertIsNotNone(ms.mean_spread)
+        self.assertGreater(ms.mean_depth, 0.0)
+        self.assertGreater(ms.total_volume, 0)
+        self.assertGreaterEqual(ms.max_drawdown_pct, 0.0)
+
+        ev = compute_event_response(sim, "AAA", event_tick=20)
+        self.assertGreater(ev.permanent_impact_pct, 0.0)
+        self.assertGreaterEqual(ev.overshoot_pct, 0.0)
+        self.assertGreaterEqual(ev.time_to_consensus, 0)
+
+        scores = compute_agent_scores(sim)
+        self.assertEqual(len(scores), len(agents))
+        self.assertEqual(scores[0].pnl, max(s.pnl for s in scores))
+
+        board = format_scoreboard(sim, "AAA", event_tick=20)
+        self.assertIn("Stylized Facts", board)
+        self.assertIn("Event Response", board)
+
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".csv") as tmp:
+            export_trace_csv(sim, "AAA", tmp.name)
+            with open(tmp.name, encoding="utf-8") as f:
+                rows = f.read().strip().splitlines()
+            self.assertEqual(len(rows), 61)  # header + 60 ticks
+
+            # Verify real-market CSV fact parser matches our exported trace
+            csv_sf = compute_stylized_facts_from_csv(tmp.name, symbol="AAA",
+                                                     price_col="mark_price", volume_col="volume")
+            self.assertAlmostEqual(csv_sf.volatility_bps, sf.volatility_bps, places=6)
+            self.assertAlmostEqual(csv_sf.excess_kurtosis, sf.excess_kurtosis, places=6)
+
+        z = compare_to_reference(sim, "AAA", DEFAULT_EQUITY_REFERENCE)
+        self.assertEqual(set(z.keys()), {"volatility_bps", "excess_kurtosis", "abs_return_acf1",
+                                         "abs_return_volume_corr", "near_limit_freq"})
 
 
 if __name__ == "__main__":
